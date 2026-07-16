@@ -190,8 +190,10 @@ stack at it via `MODEL_PATH`, so tests never depend on a committed artifact.
 
 ### Step 6 — Package as a container image
 
-`Dockerfile` starts from AWS's official `public.ecr.aws/lambda/python:3.11` base,
-installs the *runtime-only* deps (`requirements-lambda.txt` — no test/dev bloat),
+`Dockerfile` starts from AWS's official `public.ecr.aws/lambda/python:3.12` base
+(the AL2023-based image — its newer glibc has prebuilt numpy/scikit-learn wheels,
+avoiding a from-source build), installs the *runtime-only* deps
+(`requirements-lambda.txt` — no test/dev bloat),
 copies the code, and **bakes a freshly trained model into the image**. A
 self-contained image means no S3 fetch on cold start.
 
