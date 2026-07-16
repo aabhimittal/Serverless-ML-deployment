@@ -1,0 +1,7 @@
+# Minimal runtime dependencies baked into the Lambda deployment package / image.
+# Keep this lean — every megabyte counts against the 250 MB unzipped Lambda
+# limit (zip-based deploys) and affects cold-start time.
+
+scikit-learn>=1.3,<2.0
+joblib>=1.3,<2.0
+numpy>=1.24,<3.0

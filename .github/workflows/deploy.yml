@@ -1,0 +1,40 @@
+name: Deploy
+
+# Manual, opt-in deploy. Wire up the AWS credentials below (ideally via GitHub's
+# OIDC integration and a deploy role) before enabling automatic deploys.
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "Deployment stage"
+        default: "dev"
+        required: true
+
+permissions:
+  id-token: write   # for AWS OIDC role assumption
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to AWS (Serverless Framework)
+    runs-on: ubuntu-latest
+    # Guard: only runs when the AWS role ARN secret is configured.
+    if: ${{ vars.AWS_DEPLOY_ROLE_ARN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+      - name: Install Serverless Framework
+        run: npm install -g serverless@3
+
+      - name: Deploy
+        run: serverless deploy --stage ${{ github.event.inputs.stage }}
