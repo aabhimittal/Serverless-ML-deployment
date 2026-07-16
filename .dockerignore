@@ -1,0 +1,15 @@
+.git
+.github
+.venv
+venv
+node_modules
+.serverless
+.aws-sam
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+tests
+docs
+model/*.joblib
+*.md

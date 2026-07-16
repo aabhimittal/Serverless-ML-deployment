@@ -1,0 +1,60 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Serverless ML deployment — Iris classifier on AWS Lambda (container image)
+  fronted by an HTTP API. Alternative to serverless.yml for teams standardised
+  on AWS SAM / CloudFormation.
+
+# Build:   sam build
+# Deploy:  sam deploy --guided
+# Local:   sam local start-api      (then POST http://localhost:3000/predict)
+
+Globals:
+  Function:
+    Timeout: 29
+    MemorySize: 1024
+    Environment:
+      Variables:
+        MODEL_PATH: /var/task/model/model.joblib
+
+Resources:
+  PredictFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      DockerContext: ./
+      Dockerfile: Dockerfile
+      DockerTag: predict
+    Properties:
+      PackageType: Image
+      ImageConfig:
+        Command: ["src.handler.predict_handler"]
+      Events:
+        Predict:
+          Type: HttpApi
+          Properties:
+            Path: /predict
+            Method: post
+
+  HealthFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      DockerContext: ./
+      Dockerfile: Dockerfile
+      DockerTag: health
+    Properties:
+      PackageType: Image
+      MemorySize: 512
+      Timeout: 10
+      ImageConfig:
+        Command: ["src.handler.health_handler"]
+      Events:
+        Health:
+          Type: HttpApi
+          Properties:
+            Path: /health
+            Method: get
+
+Outputs:
+  ApiBaseUrl:
+    Description: Base URL of the deployed HTTP API.
+    Value: !Sub "https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com"

@@ -1,0 +1,45 @@
+# Serverless Framework configuration (container-image deploy).
+#
+# Deploy:   npx serverless deploy
+# Invoke:   npx serverless invoke -f predict --data '{"body":"{\"instances\":[{\"sepal_length\":5.1,\"sepal_width\":3.5,\"petal_length\":1.4,\"petal_width\":0.2}]}"}'
+# Remove:   npx serverless remove
+#
+# Prereqs: Node.js, the Serverless Framework (npx serverless), Docker running,
+# and AWS credentials configured (aws configure / SSO / env vars).
+
+service: serverless-ml-deployment
+
+frameworkVersion: "3"
+
+provider:
+  name: aws
+  region: ${opt:region, "us-east-1"}
+  stage: ${opt:stage, "dev"}
+  # Build the Docker image defined below and push it to a managed ECR repo.
+  ecr:
+    images:
+      inference:
+        path: ./            # build context: repo root (uses ./Dockerfile)
+
+functions:
+  predict:
+    image:
+      name: inference
+      command: ["src.handler.predict_handler"]
+    memorySize: 1024        # scikit-learn benefits from more memory (= more CPU)
+    timeout: 29             # API Gateway caps at 29s
+    events:
+      - httpApi:
+          path: /predict
+          method: post
+
+  health:
+    image:
+      name: inference
+      command: ["src.handler.health_handler"]
+    memorySize: 512
+    timeout: 10
+    events:
+      - httpApi:
+          path: /health
+          method: get
