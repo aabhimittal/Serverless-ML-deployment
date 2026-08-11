@@ -23,7 +23,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Lint (ruff)
-        run: ruff check src tests
+        run: ruff check src tests scripts
 
       - name: Train model artifact
         run: python -m src.train
@@ -32,6 +32,26 @@ jobs:
         run: pytest -q
 
       - name: Offline end-to-end smoke test
+        run: python scripts/smoke_test.py
+
+      - name: Smoke test under non-default configuration
+        # The pytest suite resets tunable env vars per test, so it cannot verify
+        # that a non-default deployment config actually serves traffic. The smoke
+        # test reads the real environment, so it can.
+        env:
+          STRICT_SCHEMA: "true"
+          MAX_BATCH_SIZE: "50"
+          CONFIDENCE_THRESHOLD: "0.9"
+          DRIFT_Z_THRESHOLD: "3.0"
+          LOG_LEVEL: "WARNING"
+        run: python scripts/smoke_test.py
+
+      - name: Smoke test with a deliberately malformed configuration
+        # A typo in a Lambda env var must degrade to defaults, not cause an outage.
+        env:
+          MAX_BATCH_SIZE: "not-a-number"
+          CONFIDENCE_THRESHOLD: "???"
+          MIN_REMAINING_MILLIS: ""
         run: python scripts/smoke_test.py
 
   docker:
