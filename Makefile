@@ -1,26 +1,36 @@
-.PHONY: help install train test lint serve smoke docker-build docker-run deploy-sls deploy-sam clean
+.PHONY: help install train test test-edge lint serve smoke docker-build docker-run deploy-sls deploy-sam clean
+
+# Invoke tools via `python -m` so they always run under the same interpreter that
+# has the dependencies installed. A bare `pytest`/`ruff` on PATH can belong to a
+# different Python, which produces confusing ModuleNotFoundError failures.
+PYTHON ?= python3
 
 help:  ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
 
 install:  ## Install dev + runtime dependencies
-	pip install -r requirements.txt
+	$(PYTHON) -m pip install -r requirements.txt
 
 train:  ## Train the model and write the artifact
-	python -m src.train
+	$(PYTHON) -m src.train
 
 test:  ## Run the test suite
-	pytest
+	$(PYTHON) -m pytest
+
+test-edge:  ## Run only the industrial edge-case suites
+	$(PYTHON) -m pytest -q tests/test_edge_cases_numeric.py tests/test_edge_cases_payload.py \
+		tests/test_drift_and_confidence.py tests/test_registry_concurrency.py \
+		tests/test_operations.py tests/test_stress_and_resilience.py
 
 lint:  ## Lint with ruff
-	ruff check src tests
+	$(PYTHON) -m ruff check src tests scripts
 
 serve:  ## Run the local FastAPI server on :8000
-	uvicorn src.api:app --reload --port 8000
+	$(PYTHON) -m uvicorn src.api:app --reload --port 8000
 
 smoke:  ## Run the offline end-to-end smoke test
-	python scripts/smoke_test.py
+	$(PYTHON) scripts/smoke_test.py
 
 docker-build:  ## Build the Lambda container image
 	docker build -t serverless-ml .

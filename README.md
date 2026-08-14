@@ -36,9 +36,11 @@ the image).
   - [Step 3 — The Lambda handler](#step-3--the-lambda-handler)
   - [Step 4 — Run it locally](#step-4--run-it-locally)
   - [Step 5 — Test everything](#step-5--test-everything)
+  - [Step 5b — What the hardening defends against](#step-5b--what-the-hardening-actually-defends-against)
   - [Step 6 — Package as a container image](#step-6--package-as-a-container-image)
   - [Step 7 — Deploy to AWS](#step-7--deploy-to-aws)
   - [Step 8 — Call the live endpoint](#step-8--call-the-live-endpoint)
+  - [Step 8b — Operate it](#step-8b--operate-it)
   - [Step 9 — CI/CD](#step-9--cicd)
   - [Step 10 — Clean up](#step-10--clean-up)
 - [The API](#the-api)
@@ -56,8 +58,14 @@ the image).
 | Infra-as-code | Serverless Framework **and** AWS SAM | Pick whichever your team already uses — both are provided |
 | HTTP front door | API Gateway **HTTP API** | Cheaper and lower-latency than REST API for this use case |
 | Local dev | FastAPI + Uvicorn | Runs the *exact same* inference code as Lambda |
-| Tests | pytest | Model, inference, handler, and API layers all covered |
+| Tests | pytest | 184 tests: model, inference, handler, API, plus industrial edge cases |
 | CI/CD | GitHub Actions | Lint → train → test → build on every push |
+
+Beyond the basic deploy, the service is hardened for real traffic: strict input
+validation (NaN/boolean/oversized-batch rejection), **input drift detection**,
+confidence flagging, thread-safe model loading, artifact integrity pinning,
+warmup handling, a Lambda time-budget guard, and structured logs + CloudWatch
+metrics. See **[docs/production-hardening.md](docs/production-hardening.md)**.
 
 ---
 
@@ -176,17 +184,68 @@ curl -s "http://localhost:9000/2015-03-31/functions/function/invocations" \
 pytest        # or: make test
 ```
 
-Four layers are covered independently:
+184 tests run offline in seconds. The first four files cover the happy path per
+layer; the rest cover the ways production actually breaks:
 
 | File | Covers |
 |---|---|
 | `tests/test_model.py` | training accuracy, save/load round-trip, missing-artifact error |
 | `tests/test_inference.py` | validation rules, batch vs single, probability outputs, caching |
 | `tests/test_handler.py` | API Gateway event parsing, status codes, error mapping |
-| `tests/test_api.py` | the FastAPI endpoints (skipped if FastAPI isn't installed) |
+| `tests/test_api.py` | the FastAPI endpoints, and parity with Lambda status codes |
+| `tests/test_edge_cases_numeric.py` | `NaN`/`Infinity`, booleans, `null`, precision, batch limits |
+| `tests/test_edge_cases_payload.py` | malformed JSON, base64, unicode, JSON bombs, event shapes |
+| `tests/test_drift_and_confidence.py` | out-of-distribution detection, confidence flagging |
+| `tests/test_registry_concurrency.py` | concurrent cold starts, checksums, failure recovery |
+| `tests/test_operations.py` | warmup pings, time budget, correlation IDs, metrics, error hygiene |
+| `tests/test_stress_and_resilience.py` | batch scale, determinism, malformed-config robustness |
 
 `tests/conftest.py` trains a fresh throwaway model into a temp dir and points the
-stack at it via `MODEL_PATH`, so tests never depend on a committed artifact.
+stack at it via `MODEL_PATH`, so tests never depend on a committed artifact. It
+also clears every tunable env var between tests, so a test that changes a limit
+cannot leak that setting into an unrelated one.
+
+### Step 5b — What the hardening actually defends against
+
+The interesting tests are the ones encoding a failure mode you would otherwise
+only discover in production. A few worth understanding:
+
+**`NaN` is valid JSON to Python.** `json.loads('{"x": NaN}')` succeeds — the
+literal is non-standard but Python accepts it. Without an explicit guard it flows
+into scikit-learn and surfaces as an opaque 500. We reject it at the edge:
+
+```bash
+curl -s localhost:8000/predict -X POST -H 'content-type: application/json' \
+  -d '{"sepal_length": NaN, "sepal_width": 3.5, "petal_length": 1.4, "petal_width": 0.2}'
+# 400: Instance at index 0: Feature 'sepal_length' is NaN. ...
+```
+
+**`True` is a number in Python.** `bool` subclasses `int`, so `float(True)` is
+`1.0` — a boolean in a float field silently scores as 1.0 instead of erroring.
+Rejected explicitly.
+
+**Confident predictions on garbage input.** A classifier returns 99% confidence
+on data unlike anything it was trained on, and nothing errors. `src/drift.py`
+compares each input against training-set statistics baked into the artifact and
+flags outliers. The classic case is a unit error — send millimetres instead of
+centimetres and you get `max_z_score: 71.5`, flagged, while still receiving the
+prediction:
+
+```bash
+python scripts/smoke_test.py   # exercises exactly this, plus 7 other paths
+```
+
+**Concurrent cold starts load the model twice.** `functools.lru_cache` caches the
+result but takes no lock while computing it, so simultaneous first-callers each
+deserialise the model — doubling peak memory exactly when a cold container is
+closest to its ceiling. `src/registry.py` uses double-checked locking; the test
+fires 16 threads through a barrier and asserts the artifact loads exactly once.
+
+**A typo'd env var shouldn't cause an outage.** `MAX_BATCH_SIZE=abc` falls back
+to the default instead of raising at cold start and failing every request.
+
+Full table of failure modes and defences:
+**[docs/production-hardening.md](docs/production-hardening.md)**.
 
 ### Step 6 — Package as a container image
 
@@ -244,6 +303,48 @@ curl -s "$API/predict" -X POST -H 'content-type: application/json' \
       ]}'
 ```
 
+### Step 8b — Operate it
+
+Every invocation emits a single-line JSON log and a CloudWatch **EMF** metric
+document. EMF means metrics are extracted from a printed log line rather than an
+API call, so they add no request latency and cannot fail the request.
+
+Query logs in CloudWatch Logs Insights:
+
+```
+fields @timestamp, request_id, model_ms, batch_size, instances_flagged
+| filter status_code = 200 and instances_flagged > 0
+| sort @timestamp desc
+```
+
+Metrics worth alarming on:
+
+| Metric | Alarm when | Because |
+|---|---|---|
+| `Errors` (dim: `error`) | rate climbs | dimensioned by error code, so you see *which* failure |
+| `DriftFlaggedInstances` | rate climbs | upstream pipeline broke, or the population moved |
+| `LowConfidencePredictions` | rate climbs | the model is degrading against live data |
+| `ColdStarts` | ratio is high | consider provisioned concurrency |
+| `ModelLatency` | p99 grows | inference time alone, excluding transport |
+
+Tune behaviour without a code change — every knob is an environment variable
+(defaults in `src/config.py`, wired in `serverless.yml` / `template.yaml`):
+
+```bash
+MAX_BATCH_SIZE=100          # cap instances per request
+CONFIDENCE_THRESHOLD=0.85   # stricter low-confidence flagging
+DRIFT_Z_THRESHOLD=4.0       # more sensitive drift detection
+STRICT_SCHEMA=true          # reject unknown fields instead of ignoring them
+```
+
+To ship a new model **without rebuilding the image**, point the function at S3
+and pin the artifact hash (an unpinned pickle load is arbitrary code execution):
+
+```bash
+MODEL_S3_URI=s3://my-bucket/models/v3/model.joblib
+MODEL_SHA256=<sha256 of the artifact>
+```
+
 ### Step 9 — CI/CD
 
 `.github/workflows/ci.yml` runs on every push: **lint → train → test → smoke
@@ -295,15 +396,33 @@ Response `200`:
       "class_id": 0,
       "class_name": "setosa",
       "confidence": 0.9808,
-      "probabilities": { "setosa": 0.9808, "versicolor": 0.0192, "virginica": 0.0 }
+      "low_confidence": false,
+      "probabilities": { "setosa": 0.9808, "versicolor": 0.0192, "virginica": 0.0 },
+      "drift": { "drift_detected": false, "max_z_score": 1.346, "flagged_features": [] }
     }
   ],
-  "model_version": "1.0.0"
+  "model_version": "1.0.0",
+  "summary": {
+    "batch_size": 1,
+    "low_confidence_count": 0,
+    "confidence_threshold": 0.7,
+    "instances_flagged": 0,
+    "max_z_score": 1.346
+  },
+  "request_id": "d4f1..."
 }
 ```
 
-Errors: `400` (bad/missing/non-numeric features or invalid JSON), `503` (model
-artifact missing), `500` (anything unexpected — never a silent failure).
+`low_confidence` and `drift` are **advisory** — the prediction is always
+returned so the caller decides what to do with a flagged result.
+
+| Code | `error` | Meaning | Retry? |
+|---|---|---|---|
+| 400 | `bad_request` | Malformed JSON, or invalid feature values (missing, `null`, `NaN`, boolean, string) | No |
+| 413 | `payload_too_large` | Batch count or body size over the limit | No — split the batch |
+| 503 | `model_unavailable` | Artifact missing or failed its integrity check | Yes, `Retry-After: 5` |
+| 503 | `insufficient_time_remaining` | Too little Lambda time left to serve safely | Yes, `Retry-After: 1` |
+| 500 | `internal_error` | Unexpected; details are in the logs under `request_id` | Yes, with backoff |
 
 ### `GET /health`
 
@@ -318,13 +437,17 @@ artifact missing), `500` (anything unexpected — never a silent failure).
 ```
 .
 ├── src/
-│   ├── config.py        # paths, feature/label schema (single source of truth)
-│   ├── model.py         # train / save / load the scikit-learn pipeline
-│   ├── inference.py     # transport-agnostic: cache model, validate, predict
-│   ├── handler.py       # AWS Lambda entry points (predict / health / router)
+│   ├── config.py        # paths, schema, and every env-tunable knob
+│   ├── model.py         # train / save / load the pipeline (+ drift reference stats)
+│   ├── validation.py    # hardened input validation + typed error taxonomy
+│   ├── drift.py         # out-of-distribution detection against training stats
+│   ├── registry.py      # thread-safe model cache, S3 fetch, checksum pinning
+│   ├── observability.py # structured JSON logs + CloudWatch EMF metrics
+│   ├── inference.py     # transport-agnostic: validate, predict, annotate
+│   ├── handler.py       # Lambda entry points (warmup, time budget, routing)
 │   ├── api.py           # local FastAPI server (same inference code)
 │   └── train.py         # CLI: python -m src.train
-├── tests/               # pytest suite (model / inference / handler / api)
+├── tests/               # 184 tests incl. industrial edge cases (see docs/)
 ├── scripts/
 │   └── smoke_test.py    # offline end-to-end check, no AWS needed
 ├── Dockerfile           # container-image Lambda (model baked in)
@@ -333,6 +456,9 @@ artifact missing), `500` (anything unexpected — never a silent failure).
 ├── Makefile             # make install / train / test / serve / smoke / deploy-*
 ├── requirements.txt     # dev + runtime deps
 ├── requirements-lambda.txt  # lean runtime-only deps for the image
+├── docs/
+│   ├── architecture.md          # layered design, request lifecycle, cold starts
+│   └── production-hardening.md  # failure modes, guards, and the tests holding them
 └── .github/workflows/   # ci.yml (test + build) · deploy.yml (manual AWS deploy)
 ```
 

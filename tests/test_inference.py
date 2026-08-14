@@ -28,7 +28,7 @@ def test_predict_batch_instances():
 
 def test_missing_feature_rejected():
     bad = {k: v for k, v in SETOSA.items() if k != "petal_width"}
-    with pytest.raises(ValidationError, match="Missing required feature"):
+    with pytest.raises(ValidationError, match="missing required feature"):
         parse_instances(bad)
 
 
@@ -44,7 +44,9 @@ def test_empty_instances_rejected():
 
 
 def test_get_model_is_cached():
-    inference.get_model.cache_clear()
+    from src import registry
+
+    registry.reset()
     first = inference.get_model()
     second = inference.get_model()
     assert first is second

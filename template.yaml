@@ -16,6 +16,15 @@ Globals:
     Environment:
       Variables:
         MODEL_PATH: /var/task/model/model.joblib
+        # Operational tuning — see src/config.py for every supported variable.
+        LOG_LEVEL: INFO
+        METRICS_ENABLED: "true"
+        MAX_BATCH_SIZE: "500"        # bounds per-request memory
+        MAX_PAYLOAD_BYTES: "1048576" # reject >1 MiB before parsing
+        CONFIDENCE_THRESHOLD: "0.70" # below this, flag low_confidence
+        DRIFT_Z_THRESHOLD: "6.0"     # |z| beyond this flags out-of-distribution input
+        MIN_REMAINING_MILLIS: "250"  # refuse work that cannot finish in time
+        STRICT_SCHEMA: "false"       # true = reject unknown fields instead of ignoring
 
 Resources:
   PredictFunction:
